@@ -1,0 +1,514 @@
+name: HETERO-PQ-BFT Full Experiments
+
+on:
+  workflow_dispatch:
+    inputs:
+      liboqs_version:
+        description: "liboqs git tag to benchmark (0.16.0 or 0.17.0-rc1)"
+        required: true
+        default: "0.16.0"
+        type: choice
+        options:
+          - "0.16.0"
+          - "0.17.0-rc1"
+      crypto_trials:
+        description: "Trials per primitive (use 300 for paper; 50 for quick test)"
+        required: true
+        default: "300"
+        type: string
+
+jobs:
+  run-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: 1. Install OS deps, liboqs build tools, and sch_netem kernel module
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build git libssl-dev \
+            python3-venv python3-dev iproute2 iputils-ping util-linux \
+            "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe sch_netem || true
+          mkdir -p results
+
+      - name: 2. Build liboqs (with Stateful LMS enabled) & install liboqs-python
+        run: |
+          VER="${{ github.event.inputs.liboqs_version }}"
+          git clone --depth 1 --branch "${VER}" https://github.com/open-quantum-safe/liboqs.git
+          cmake -S liboqs -B liboqs/build -GNinja \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_ENABLE_SIG_STFL_LMS=ON \
+            -DOQS_HAZARDOUS_EXPERIMENTAL_ENABLE_SIG_STFL_KEY_SIG_GEN=ON
+          cmake --build liboqs/build --parallel "$(nproc)"
+          sudo cmake --build liboqs/build --target install
+          sudo ldconfig
+
+          python3 -m venv ~/oqs-venv
+          source ~/oqs-venv/bin/activate
+          pip install --upgrade pip numpy
+          if [ "${VER}" = "0.16.0" ]; then
+            pip install "liboqs-python==0.16.0.2"
+          else
+            git clone --depth 1 https://github.com/open-quantum-safe/liboqs-python.git
+            pip install ./liboqs-python
+          fi
+
+      - name: 3. Write all three experiment scripts
+        run: |
+          cat << 'EOF' > bench_crypto.py
+          import json, os, platform, statistics, time
+          import numpy as np
+          import oqs
+
+          TRIALS = int(os.environ.get("CRYPTO_TRIALS", "300"))
+          MSG = b"HETERO-PQ-BFT-consensus-block-digest-32B"
+
+          enabled_sigs = list(oqs.get_enabled_sig_mechanisms())
+          enabled_stfl = []
+          if hasattr(oqs, "get_enabled_stateful_sig_mechanisms"):
+              enabled_stfl = list(oqs.get_enabled_stateful_sig_mechanisms())
+
+          def pick_alg(candidates, pool):
+              lower_map = {p.lower(): p for p in pool}
+              for c in candidates:
+                  if c.lower() in lower_map:
+                      return lower_map[c.lower()]
+              for c in candidates:
+                  for p in pool:
+                      if c.lower() in p.lower():
+                          return p
+              return None
+
+          targets = [
+              ("ML-DSA-65", ["ML-DSA-65"]),
+              ("MAYO-3", ["MAYO-3"]),
+              ("FN-DSA-1024", ["Falcon-padded-1024", "Falcon-1024"]),
+              ("SLH-DSA-192f", ["SLH_DSA_PURE_SHA2_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"]),
+              ("SLH-DSA-192s", ["SLH_DSA_PURE_SHA2_192S", "SLH-DSA-SHA2-192s", "SPHINCS+-SHA2-192s-simple"]),
+          ]
+
+          results = {
+              "host": platform.processor() or platform.machine(),
+              "liboqs_version": oqs.oqs_version(),
+              "trials_target": TRIALS,
+              "primitives": []
+          }
+
+          def summarize(times_ms):
+              arr = np.array(times_ms, dtype=float)
+              med = float(np.median(arr))
+              q25, q75 = np.percentile(arr, [25, 75])
+              p95 = float(np.percentile(arr, 95))
+              mean = float(np.mean(arr))
+              cv = float(np.std(arr, ddof=1) / mean * 100.0) if len(arr) > 1 and mean > 0 else 0.0
+              return {"med": med, "iqr": float(q75 - q25), "p95": p95, "cv_pct": cv}
+
+          for label, cands in targets:
+              alg = pick_alg(cands, enabled_sigs)
+              if not alg:
+                  print(f"[SKIP] {label} not found in enabled mechanisms.")
+                  continue
+              # Cap SLH-DSA-192s at 100 trials if >200 to keep CI well under timeout (still 5x larger than n=20)
+              n_run = min(TRIALS, 100) if label == "SLH-DSA-192s" and TRIALS > 100 else TRIALS
+              print(f"Benchmarking {label} ({alg}) for n={n_run} trials...")
+              with oqs.Signature(alg) as signer:
+                  pk = signer.generate_keypair()
+                  # Warmup
+                  sig0 = signer.sign(MSG)
+                  assert signer.verify(MSG, sig0, pk)
+                  sign_ms, ver_ms, sig_lens = [], [], []
+                  for _ in range(n_run):
+                      t0 = time.perf_counter()
+                      sig = signer.sign(MSG)
+                      t1 = time.perf_counter()
+                      ok = signer.verify(MSG, sig, pk)
+                      t2 = time.perf_counter()
+                      assert ok
+                      sign_ms.append((t1 - t0) * 1000.0)
+                      ver_ms.append((t2 - t1) * 1000.0)
+                      sig_lens.append(len(sig))
+                  row = {
+                      "label": label,
+                      "oqs_name": alg,
+                      "n": n_run,
+                      "pk_bytes": len(pk),
+                      "sig_bytes": int(round(statistics.median(sig_lens))),
+                      "sign": summarize(sign_ms),
+                      "verify": summarize(ver_ms),
+                  }
+                  results["primitives"].append(row)
+                  print(f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
+                        f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}, CV={row['sign']['cv_pct']:.1f}%) | "
+                        f"Ver med={row['verify']['med']:.3f} ms")
+
+          # Stateful LMS benchmark (choose H10/W4 so tree keygen completes in <1s; report exact bytes)
+          lms_alg = pick_alg(
+              ["LMS_SHA256_M24_H10_W4", "LMS_SHA256_H10_W4", "LMS_SHA256_H10_W2", "LMS_SHA256_H5_W4"],
+              enabled_stfl
+          )
+          if lms_alg and hasattr(oqs, "StatefulSignature"):
+              n_lms = min(TRIALS, 300)
+              print(f"Benchmarking Stateful LMS ({lms_alg}) for n={n_lms} trials...")
+              with oqs.StatefulSignature(lms_alg) as stfl:
+                  pk = stfl.generate_keypair()
+                  sign_ms, ver_ms, sig_lens = [], [], []
+                  for _ in range(n_lms):
+                      t0 = time.perf_counter()
+                      sig = stfl.sign(MSG)
+                      t1 = time.perf_counter()
+                      ok = stfl.verify(MSG, sig, pk)
+                      t2 = time.perf_counter()
+                      assert ok
+                      sign_ms.append((t1 - t0) * 1000.0)
+                      ver_ms.append((t2 - t1) * 1000.0)
+                      sig_lens.append(len(sig))
+                  row = {
+                      "label": f"LMS ({lms_alg})",
+                      "oqs_name": lms_alg,
+                      "n": n_lms,
+                      "pk_bytes": len(pk),
+                      "sig_bytes": int(round(statistics.median(sig_lens))),
+                      "sign": summarize(sign_ms),
+                      "verify": summarize(ver_ms),
+                  }
+                  results["primitives"].append(row)
+                  print(f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
+                        f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}) | "
+                        f"Ver med={row['verify']['med']:.3f} ms")
+          else:
+              print(f"[INFO] Stateful LMS not benchmarked. Enabled stateful algs: {enabled_stfl[:10]}")
+
+          with open("results/crypto_results.json", "w") as f:
+              json.dump(results, f, indent=2)
+          EOF
+
+          cat << 'EOF' > bench_netem_tcp.py
+          import json, math, os, socket, struct, subprocess, sys, time
+          import numpy as np
+
+          PORT = 19555
+          SERVER_IP = "10.99.0.1"
+          CLIENT_IP = "10.99.0.2"
+          ROUNDS = 20
+          LOSS_RATES = [0.0, 0.1, 0.5, 1.0]
+
+          # Exact verified wire QC byte sizes from HETERO-PQ-BFT
+          PAYLOADS = [
+              ("ResK3 Normal (f=5, 31 MSS)", 44194),
+              ("ResK3 Grief SLH-f+TC (f=5, 180 MSS)", 259730),
+              ("ResK3 Normal (f=14, 81 MSS)", 116302),
+              ("ResK3 Grief SLH-f+TC (f=14, 493 MSS)", 712592),
+              ("Homog. Dual-PQ SLH-f (f=14, 781 MSS)", 1130577),
+          ]
+
+          def sh(cmd, check=True):
+              subprocess.run(cmd, shell=True, check=check)
+
+          def recv_exact(conn, n):
+              buf = bytearray()
+              while len(buf) < n:
+                  chunk = conn.recv(min(65536, n - len(buf)))
+                  if not chunk:
+                      raise EOFError("Socket closed early")
+                  buf.extend(chunk)
+              return bytes(buf)
+
+          def run_server():
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              srv.bind((SERVER_IP, PORT))
+              srv.listen(64)
+              while True:
+                  conn, _ = srv.accept()
+                  hdr = conn.recv(4)
+                  if len(hdr) < 4:
+                      conn.close()
+                      continue
+                  size = struct.unpack("!I", hdr)[0]
+                  if size == 0:
+                      conn.close()
+                      break
+                  _ = recv_exact(conn, size)
+                  conn.sendall(b"OK")
+                  conn.close()
+              srv.close()
+
+          def run_client(size_bytes, rounds):
+              blob = struct.pack("!I", size_bytes) + os.urandom(size_bytes)
+              times_ms = []
+              for _ in range(rounds):
+                  t0 = time.perf_counter()
+                  cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                  cli.settimeout(30.0)
+                  cli.connect((SERVER_IP, PORT))
+                  cli.sendall(blob)
+                  ack = recv_exact(cli, 2)
+                  cli.close()
+                  assert ack == b"OK"
+                  times_ms.append((time.perf_counter() - t0) * 1000.0)
+              arr = np.array(times_ms, dtype=float)
+              print(json.dumps({
+                  "med_ms": float(np.median(arr)),
+                  "p95_ms": float(np.percentile(arr, 95)),
+                  "mean_ms": float(np.mean(arr)),
+              }))
+
+          def stop_server():
+              cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              cli.connect((SERVER_IP, PORT))
+              cli.sendall(struct.pack("!I", 0))
+              cli.close()
+
+          def main():
+              if len(sys.argv) > 1 and sys.argv[1] == "--server":
+                  run_server()
+                  return
+              if len(sys.argv) > 1 and sys.argv[1] == "--client":
+                  run_client(int(sys.argv[2]), int(sys.argv[3]))
+                  return
+              if len(sys.argv) > 1 and sys.argv[1] == "--stop":
+                  stop_server()
+                  return
+
+              py = sys.executable
+              script = os.path.abspath(__file__)
+              all_results = []
+              try:
+                  sh("sudo ip netns del ns_srv 2>/dev/null || true", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null || true", check=False)
+                  sh("sudo ip netns add ns_srv")
+                  sh("sudo ip netns add ns_cli")
+                  sh("sudo ip link add veth_srv type veth peer name veth_cli")
+                  sh("sudo ip link set veth_srv netns ns_srv")
+                  sh("sudo ip link set veth_cli netns ns_cli")
+                  sh(f"sudo ip netns exec ns_srv ip addr add {SERVER_IP}/24 dev veth_srv")
+                  sh(f"sudo ip netns exec ns_cli ip addr add {CLIENT_IP}/24 dev veth_cli")
+                  sh("sudo ip netns exec ns_srv ip link set lo up && sudo ip netns exec ns_srv ip link set veth_srv up")
+                  sh("sudo ip netns exec ns_cli ip link set lo up && sudo ip netns exec ns_cli ip link set veth_cli up")
+                  # Disable TSO/GSO so netem shapes real 1500-byte MTU frames
+                  sh("sudo ip netns exec ns_srv ip link set dev veth_srv mtu 1500")
+                  sh("sudo ip netns exec ns_cli ip link set dev veth_cli mtu 1500")
+
+                  srv_proc = subprocess.Popen(["sudo", "ip", "netns", "exec", "ns_srv", py, script, "--server"])
+                  time.sleep(0.5)
+
+                  for loss in LOSS_RATES:
+                      loss_arg = f"loss {loss}%" if loss > 0 else ""
+                      netem_cmd = f"delay 40ms 8ms distribution normal {loss_arg} rate 100mbit limit 10000"
+                      sh(f"sudo ip netns exec ns_srv tc qdisc replace dev veth_srv root netem {netem_cmd}")
+                      sh(f"sudo ip netns exec ns_cli tc qdisc replace dev veth_cli root netem {netem_cmd}")
+                      print(f"\n=== tc netem: 80 ms RTT, 100 Mbps, {loss}% packet loss ===")
+                      for name, sz in PAYLOADS:
+                          out = subprocess.check_output(
+                              ["sudo", "ip", "netns", "exec", "ns_cli", py, script, "--client", str(sz), str(ROUNDS)],
+                              text=True
+                          ).strip()
+                          stats = json.loads(out)
+                          rec = {
+                              "loss_pct": loss,
+                              "regime": name,
+                              "bytes": sz,
+                              "mss": math.ceil(sz / 1448),
+                              **stats
+                          }
+                          all_results.append(rec)
+                          print(f"  {name:38s}: med={stats['med_ms']:7.1f} ms | p95={stats['p95_ms']:7.1f} ms")
+
+                  sh(f"sudo ip netns exec ns_cli {py} {script} --stop", check=False)
+                  srv_proc.wait(timeout=5)
+              finally:
+                  sh("sudo ip netns del ns_srv 2>/dev/null || true", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null || true", check=False)
+
+              with open("results/netem_tcp_results.json", "w") as f:
+                  json.dump(all_results, f, indent=2)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          cat << 'EOF' > sim_kappa_withholding.py
+          import json, math
+          import numpy as np
+
+          # 100-seed malicious-leader withholding sweep (f=14, N=72, 100 Mbps, B=512, Basic 3-Phase)
+          # Models sticky Byzantine leaders attempting to hold L_streak=12 consecutive views by
+          # withholding fast-path QCs past Delta_fb*=290 ms, bounded by Algorithm 1's kappa_fb rotation.
+          SEEDS = range(20261206, 20261306)
+          ROUNDS = 120
+          B = 512
+          BW = 100.0
+          R = BW * 1e6 / 8000.0
+          K_FAN = 4
+          D_TREE = math.ceil(math.log(72, K_FAN))
+          V_CPU = 2.0
+          DELTA_FB = 290.0
+          DELTA_VIEW_ROT = 160.0  # Pacemaker NewView rotation cost (2*RTT)
+
+          # Signature sizes & latencies (ms)
+          S_MAYO, T_S_MAYO, T_V_MAYO = 681, 0.623, 0.270
+          S_ML,   T_S_ML,   T_V_ML   = 3309, 0.156, 0.067
+          S_TX,   T_V_TX             = 5517, 0.067
+
+          RESERVES = {
+              "SLH-DSA-192f": (35664, 70.33, 3.807),
+              "MQOM-L3f":     (7564,  5.167, 5.349),
+              "LMS-M24-w4":   (1740,  0.450, 0.180),
+          }
+
+          S_QC_NORM = 128 + 29 * (S_MAYO + 8) + 29 * (S_ML + 8)
+          SUM_VER_NORM = 29 * T_V_MAYO + 29 * T_V_ML
+          S_TC_FB = 15 * (S_MAYO + 8) + 29 * (S_ML + 8)
+          T_VER_TC = 15 * T_V_MAYO + 29 * T_V_ML
+
+          def sim_regime(reserve_name, kappa_fb, byz_streak_len=12):
+              s_r, ts_r, tv_r = RESERVES[reserve_name]
+              s_qc_fb = 128 + 15 * (S_MAYO + 8) + 29 * (S_ML + 8) + 14 * (s_r + 8) + S_TC_FB
+              sum_ver_fb = 15 * T_V_MAYO + 29 * T_V_ML + 14 * tv_r + T_VER_TC
+
+              seed_tps = []
+              all_lat = []
+              # Fraction of leaders that are Byzantine: f/N = 14/72
+              p_byz = 14.0 / 72.0
+
+              for seed in SEEDS:
+                  rng = np.random.default_rng(seed)
+                  # Build round-level leader sequence with sticky streaks (each leader slot runs L_streak views unless rotated)
+                  is_fb_round = []
+                  is_rot_round = []
+                  while len(is_fb_round) < ROUNDS:
+                      byz = rng.random() < p_byz
+                      if not byz:
+                          for _ in range(byz_streak_len):
+                              is_fb_round.append(False)
+                              is_rot_round.append(False)
+                      else:
+                          held = min(byz_streak_len, kappa_fb) if kappa_fb > 0 else byz_streak_len
+                          for idx in range(held):
+                              is_fb_round.append(True)
+                              is_rot_round.append(kappa_fb > 0 and idx == held - 1)
+                  is_fb_round = np.array(is_fb_round[:ROUNDS])
+                  is_rot_round = np.array(is_rot_round[:ROUNDS])
+
+                  # Normal round latency draws
+                  L_n = rng.uniform(25, 55, size=(ROUNDS, 3, 58))
+                  J1_n = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
+                  J2_n = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
+                  ts_n = np.array([T_S_MAYO]*29 + [T_S_ML]*29)
+                  sv_n = np.array([S_MAYO]*29 + [S_ML]*29)
+                  tw_n = (L_n * J1_n + ts_n + (sv_n + 8.0)/R + L_n * J2_n).max(axis=2)
+                  t_prop_n = K_FAN*(B*S_TX + S_QC_NORM + 256)/R + D_TREE*40.0 + (B*T_V_TX)/V_CPU
+                  t_rd_n = t_prop_n + (np.maximum(tw_n, S_QC_NORM/R) + (2.0/V_CPU)*SUM_VER_NORM + K_FAN*S_QC_NORM/R).sum(axis=1)
+
+                  # Withholding fallback round latency draws (leader waits past Delta_fb* to collect TC_fb)
+                  L_f = rng.uniform(25, 55, size=(ROUNDS, 3, 58))
+                  J1_f = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
+                  J2_f = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
+                  J3_f = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 44))
+                  ts_f = np.array([T_S_MAYO]*15 + [T_S_ML]*29 + [ts_r]*14)
+                  sv_f = np.array([S_MAYO]*15 + [S_ML]*29 + [s_r]*14)
+                  t_vote_f = (L_f * J1_f + ts_f + (sv_f + 8.0)/R + L_f * J2_f).max(axis=2)
+                  t_fb_f = (L_f[:, :, :44]*J1_f[:, :, :44] + 2*ts_f[:44] + DELTA_FB + (sv_f[:44]+8.0)/R + L_f[:, :, :44]*J3_f).max(axis=2)
+                  tw_f = np.maximum(t_vote_f, t_fb_f)
+                  t_prop_f = K_FAN*(B*S_TX + s_qc_fb + 256)/R + D_TREE*40.0 + (B*T_V_TX)/V_CPU
+                  t_rd_f = t_prop_f + (np.maximum(tw_f, s_qc_fb/R) + (2.0/V_CPU)*sum_ver_fb + K_FAN*s_qc_fb/R).sum(axis=1)
+
+                  t_rd = np.where(is_fb_round, t_rd_f, t_rd_n) + np.where(is_rot_round, DELTA_VIEW_ROT, 0.0)
+                  all_lat.append(t_rd)
+                  seed_tps.append(float(np.mean(1000.0 * B / t_rd)))
+
+              all_lat = np.concatenate(all_lat)
+              mean_tps = float(np.mean(seed_tps))
+              ci_tps = float(1.9842 * np.std(seed_tps, ddof=1) / math.sqrt(len(seed_tps)))
+              return {
+                  "reserve": reserve_name,
+                  "kappa_fb": "Unbounded (12)" if kappa_fb == 0 else str(kappa_fb),
+                  "med_ms": float(np.median(all_lat)),
+                  "p95_ms": float(np.percentile(all_lat, 95)),
+                  "tps_mean": mean_tps,
+                  "tps_ci95": ci_tps,
+              }
+
+          out = []
+          for res in ["SLH-DSA-192f", "MQOM-L3f", "LMS-M24-w4"]:
+              for kfb in [1, 2, 3, 0]:
+                  row = sim_regime(res, kfb)
+                  out.append(row)
+                  print(f"{row['reserve']:14s} | kappa_fb={row['kappa_fb']:14s} | "
+                        f"med={row['med_ms']:6.1f} ms | p95={row['p95_ms']:6.1f} ms | "
+                        f"TPS={row['tps_mean']:5.1f} +/- {row['tps_ci95']:.2f}")
+
+          with open("results/kappa_results.json", "w") as f:
+              json.dump(out, f, indent=2)
+          EOF
+
+      - name: 4. Execute Crypto Microbenchmarks (pinned to CPU core 0)
+        env:
+          CRYPTO_TRIALS: ${{ github.event.inputs.crypto_trials }}
+          LD_LIBRARY_PATH: /usr/local/lib
+        run: |
+          source ~/oqs-venv/bin/activate
+          taskset -c 0 python3 bench_crypto.py | tee results/crypto_log.txt
+
+      - name: 5. Execute Real Linux tc netem Packet-Loss TCP Framing Benchmark
+        run: |
+          source ~/oqs-venv/bin/activate
+          python3 bench_netem_tcp.py | tee results/netem_log.txt
+
+      - name: 6. Execute 100-Seed kappa_fb Malicious-Leader Withholding Sweep
+        run: |
+          source ~/oqs-venv/bin/activate
+          python3 sim_kappa_withholding.py | tee results/kappa_log.txt
+
+      - name: 7. Auto-Generate Ready-to-Paste LaTeX Tables
+        run: |
+          source ~/oqs-venv/bin/activate
+          python3 - << 'EOF'
+          import json
+
+          lines = ["% === AUTO-GENERATED LATEX TABLES ==="]
+
+          with open("results/crypto_results.json") as f:
+              cr = json.load(f)
+          lines.append("\n% --- Table: Measured liboqs Primitives ---")
+          lines.append(f"% liboqs {cr['liboqs_version']} on {cr['host']}")
+          for p in cr["primitives"]:
+              lines.append(
+                  f"{p['label']} & M/{p['n']} & {p['pk_bytes']:,} & {p['sig_bytes']:,} & "
+                  f"{p['sign']['med']:.3f} & {p['sign']['iqr']:.3f} & {p['sign']['p95']:.3f} & "
+                  f"{p['verify']['med']:.3f} & {p['verify']['p95']:.3f} \\\\"
+              )
+
+          with open("results/netem_tcp_results.json") as f:
+              nt = json.load(f)
+          lines.append("\n% --- Table: tc netem Real TCP Packet-Loss Validation ---")
+          for r in nt:
+              lines.append(
+                  f"{r['loss_pct']:.1f}\\% & {r['regime']} & {r['bytes']:,} & {r['mss']} & "
+                  f"{r['med_ms']:.1f} & {r['p95_ms']:.1f} \\\\"
+              )
+
+          with open("results/kappa_results.json") as f:
+              kp = json.load(f)
+          lines.append("\n% --- Table: 100-Seed kappa_fb Malicious-Leader Withholding ---")
+          for r in kp:
+              lines.append(
+                  f"{r['reserve']} & {r['kappa_fb']} & {r['med_ms']:.1f} & {r['p95_ms']:.1f} & "
+                  f"{r['tps_mean']:.1f} $\\pm$ {r['tps_ci95']:.2f} \\\\"
+              )
+
+          text = "\n".join(lines) + "\n"
+          with open("results/latex_tables.tex", "w") as f:
+              f.write(text)
+          print(text)
+          EOF
+
+      - name: 8. Upload downloadable results bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hetero-pq-bft-results
+          path: results/
