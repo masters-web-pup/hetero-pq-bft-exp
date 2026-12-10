@@ -468,45 +468,93 @@ jobs:
         run: |
           source ~/oqs-venv/bin/activate
           python3 - << 'EOF'
-          import json
+          import json, os
 
-          lines = ["% === AUTO-GENERATED LATEX TABLES ==="]
-
-          with open("results/crypto_results.json") as f:
-              cr = json.load(f)
-          lines.append("\n% --- Table: Measured liboqs Primitives ---")
-          lines.append(f"% liboqs {cr['liboqs_version']} on {cr['host']}")
-          for p in cr["primitives"]:
-              lines.append(
-                  f"{p['label']} & M/{p['n']} & {p['pk_bytes']:,} & {p['sig_bytes']:,} & "
-                  f"{p['sign']['med']:.3f} & {p['sign']['iqr']:.3f} & {p['sign']['p95']:.3f} & "
-                  f"{p['verify']['med']:.3f} & {p['verify']['p95']:.3f} \\\\"
+          def esc(s):
+              return (
+                  str(s)
+                  .replace("\\", "\\textbackslash{}")
+                  .replace("_", "\\_")
+                  .replace("%", "\\%")
+                  .replace("&", "\\&")
               )
 
-          with open("results/netem_tcp_results.json") as f:
-              nt = json.load(f)
-          lines.append("\n% --- Table: tc netem Real TCP Packet-Loss Validation ---")
-          for r in nt:
-              lines.append(
-                  f"{r['loss_pct']:.1f}\\% & {r['regime']} & {r['bytes']:,} & {r['mss']} & "
-                  f"{r['med_ms']:.1f} & {r['p95_ms']:.1f} \\\\"
-              )
+          lines = ["% === AUTO-GENERATED READY-TO-PASTE IEEETRAN LATEX TABLES ==="]
 
-          with open("results/kappa_results.json") as f:
-              kp = json.load(f)
-          lines.append("\n% --- Table: 100-Seed kappa_fb Malicious-Leader Withholding ---")
-          for r in kp:
-              lines.append(
-                  f"{r['reserve']} & {r['kappa_fb']} & {r['med_ms']:.1f} & {r['p95_ms']:.1f} & "
-                  f"{r['tps_mean']:.1f} $\\pm$ {r['tps_ci95']:.2f} \\\\"
-              )
+          # 1. Measured liboqs Primitives (drop-in rows for tab:primitives)
+          if os.path.exists("results/crypto_results.json"):
+              with open("results/crypto_results.json") as f:
+                  cr = json.load(f)
+              lines.append(f"\n% --- Measured liboqs {cr.get('liboqs_version','?')} on {cr.get('host','?')} ---")
+              lines.append("% Paste these rows into tab:primitives in Section IV.A:")
+              for p in cr.get("primitives", []):
+                  lines.append(
+                      f"{esc(p['label'])} & M/{p['n']} & {p['pk_bytes']:,} & {p['sig_bytes']:,} & "
+                      f"{p['sign']['med']:.3f} & {p['sign']['iqr']:.3f} & {p['sign']['p95']:.3f} & "
+                      f"{p['verify']['med']:.3f} & {p['verify']['p95']:.3f} \\\\"
+                  )
+
+          # 2. Complete IEEEtran table for tc netem packet-loss TCP validation
+          if os.path.exists("results/netem_tcp_results.json"):
+              with open("results/netem_tcp_results.json") as f:
+                  nt = json.load(f)
+              lines.extend([
+                  "",
+                  r"\begin{table}[!t]",
+                  r"\centering",
+                  r"\caption{Linux \texttt{tc netem} Real TCP Packet-Loss Validation (100~Mbps, 80~ms RTT, MTU~1500)}",
+                  r"\label{tab:netem_loss}",
+                  r"\setlength{\tabcolsep}{2.0pt}",
+                  r"\resizebox{\columnwidth}{!}{%",
+                  r"\begin{tabular}{@{}rlrrrr@{}}",
+                  r"\toprule",
+                  r"\textbf{Loss} & \textbf{QC Regime} & \textbf{Bytes} & \textbf{MSS} & \textbf{Med (ms)} & \textbf{p95 (ms)} \\",
+                  r"\midrule",
+              ])
+              for r in nt:
+                  lines.append(
+                      f"{r['loss_pct']:.1f}\\% & {esc(r['regime'])} & {r['bytes']:,} & "
+                      f"{r['mss']} & {r['med_ms']:.1f} & {r['p95_ms']:.1f} \\\\"
+                  )
+              lines.extend([
+                  r"\bottomrule",
+                  r"\end{tabular}}",
+                  r"\end{table}",
+              ])
+
+          # 3. Complete IEEEtran table for 100-seed kappa_fb leader-withholding sweep
+          if os.path.exists("results/kappa_results.json"):
+              with open("results/kappa_results.json") as f:
+                  kp = json.load(f)
+              lines.extend([
+                  "",
+                  r"\begin{table}[!t]",
+                  r"\centering",
+                  r"\caption{100-Seed Malicious-Leader Withholding Sensitivity ($f=14$, 100~Mbps, Basic 3-Phase, $B=512$)}",
+                  r"\label{tab:kappa_withhold}",
+                  r"\setlength{\tabcolsep}{2.4pt}",
+                  r"\resizebox{\columnwidth}{!}{%",
+                  r"\begin{tabular}{@{}lcrrr@{}}",
+                  r"\toprule",
+                  r"\textbf{Reserve} & \textbf{$\kappa_{\text{fb}}$} & \textbf{Med (ms)} & \textbf{p95 (ms)} & \textbf{TPS $\pm$ 95\% CI} \\",
+                  r"\midrule",
+              ])
+              for r in kp:
+                  lines.append(
+                      f"{esc(r['reserve'])} & {esc(r['kappa_fb'])} & {r['med_ms']:.1f} & "
+                      f"{r['p95_ms']:.1f} & {r['tps_mean']:.1f} $\\pm$ {r['tps_ci95']:.2f} \\\\"
+                  )
+              lines.extend([
+                  r"\bottomrule",
+                  r"\end{tabular}}",
+                  r"\end{table}",
+              ])
 
           text = "\n".join(lines) + "\n"
           with open("results/latex_tables.tex", "w") as f:
               f.write(text)
           print(text)
           EOF
-
       - name: 8. Upload downloadable results bundle
         uses: actions/upload-artifact@v4
         with:
