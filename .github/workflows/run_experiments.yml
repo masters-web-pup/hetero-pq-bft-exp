@@ -29,13 +29,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake ninja-build git libssl-dev \
-            python3-venv python3-dev iproute2 iputils-ping util-linux \
-            "linux-modules-extra-$(uname -r)" |
-
-| true
-          sudo modprobe sch_netem |
-
-| true
+            python3-venv python3-dev iproute2 iputils-ping util-linux
+          if ! sudo apt-get install -y "linux-modules-extra-$(uname -r)"; then
+            echo "Optional linux-modules-extra package skipped for this kernel."
+          fi
+          if ! sudo modprobe sch_netem; then
+            echo "modprobe sch_netem skipped (may be built into kernel)."
+          fi
           mkdir -p results
 
       - name: 2. Build liboqs (with Stateful LMS enabled), install liboqs-python, and verify import
@@ -47,6 +47,7 @@ jobs:
           git clone --depth 1 --branch "${VER}" https://github.com/open-quantum-safe/liboqs.git
           cmake -S liboqs -B liboqs/build -GNinja \
             -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DOQS_BUILD_ONLY_LIB=ON \
@@ -55,9 +56,7 @@ jobs:
           cmake --build liboqs/build --parallel "$(nproc)"
           sudo cmake --build liboqs/build --target install
           sudo ldconfig
-          ls -la /usr/local/lib/liboqs* |
-
-| true
+          ls -la /usr/local/lib/liboqs*
 
           python3 -m venv ~/oqs-venv
           source ~/oqs-venv/bin/activate
@@ -69,7 +68,7 @@ jobs:
             pip install ./liboqs-python
           fi
 
-          export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
           export OQS_INSTALL_PATH="/usr/local"
           python3 -c "import oqs; print('Loaded liboqs:', oqs.oqs_version(), 'wrapper:', oqs.oqs_python_version())"
 
@@ -119,8 +118,8 @@ jobs:
               ("MAYO-3", ["MAYO-3"]),
               ("SNOVA-III", ["SNOVA_III_S_AES", "SNOVA_III_S", "SNOVA_III_B", "SNOVA_III_K"]),
               ("FN-DSA-1024", ["Falcon-padded-1024", "Falcon-1024"]),
-              ("SLH-DSA-192f", ["SLH_DSA_PURE_SHA2_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"]),
-              ("SLH-DSA-192s", ["SLH_DSA_PURE_SHA2_192S", "SLH-DSA-SHA2-192s", "SPHINCS+-SHA2-192s-simple"]),
+              ("SLH-DSA-192f", ["SLH_DSA_PURE_SHA2_192F", "SLH_DSA_PURE_SHAKE_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"]),
+              ("SLH-DSA-192s", ["SLH_DSA_PURE_SHA2_192S", "SLH_DSA_PURE_SHAKE_192S", "SLH-DSA-SHA2-192s", "SPHINCS+-SHA2-192s-simple"]),
           ]
 
           results = {
@@ -139,7 +138,6 @@ jobs:
                   print("[SKIP]", msg)
                   results["errors"].append(msg)
                   continue
-              # Match Section IV.A n >= 200 commitment for SLH-DSA-192s while bounding runtime (~5 min)
               n_run = min(TRIALS, 200) if label == "SLH-DSA-192s" and TRIALS > 200 else TRIALS
               try:
                   print(f"Benchmarking {label} ({alg}) for n={n_run} trials...")
@@ -179,7 +177,6 @@ jobs:
                   traceback.print_exc()
                   results["errors"].append(err)
 
-          # Stateful LMS benchmark isolated in try/except so it cannot block stateless output
           lms_alg = pick_alg(
               ["LMS_SHA256_M24_H10_W4", "LMS_SHA256_H10_W4", "LMS_SHA256_H10_W2", "LMS_SHA256_H5_W4"],
               enabled_stfl,
@@ -188,14 +185,14 @@ jobs:
               try:
                   n_lms = min(TRIALS, 300)
                   print(f"Benchmarking Stateful LMS ({lms_alg}) for n={n_lms} trials...")
-                  with oqs.StatefulSignature(lms_alg) as stfl:
+                  with oqs.StatefulSignature(lms_alg) as stfl, oqs.StatefulSignature(lms_alg) as verifier:
                       pk = stfl.generate_keypair()
                       sign_ms, ver_ms, sig_lens = [], [], []
                       for _ in range(n_lms):
                           t0 = time.perf_counter()
                           sig = stfl.sign(MSG)
                           t1 = time.perf_counter()
-                          ok = stfl.verify(MSG, sig, pk)
+                          ok = verifier.verify(MSG, sig, pk)
                           t2 = time.perf_counter()
                           assert ok
                           sign_ms.append((t1 - t0) * 1000.0)
@@ -241,7 +238,6 @@ jobs:
           ROUNDS = 50
           LOSS_RATES = [0.0, 0.1, 0.5, 1.0]
 
-          # Exact verified wire QC byte sizes from HETERO-PQ-BFT
           PAYLOADS = [
               ("ResK3 Normal (f=5, 31 MSS)", 44194),
               ("ResK3 Grief SLH-f+TC (f=5, 180 MSS)", 259730),
@@ -323,12 +319,8 @@ jobs:
               script = os.path.abspath(__file__)
               all_results = []
               try:
-                  sh("sudo ip netns del ns_srv 2>/dev/null |
-
-| true", check=False)
-                  sh("sudo ip netns del ns_cli 2>/dev/null |
-
-| true", check=False)
+                  sh("sudo ip netns del ns_srv 2>/dev/null", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null", check=False)
                   sh("sudo ip netns add ns_srv")
                   sh("sudo ip netns add ns_cli")
                   sh("sudo ip link add veth_srv type veth peer name veth_cli")
@@ -369,12 +361,8 @@ jobs:
                   sh(f"sudo ip netns exec ns_cli {py} {script} --stop", check=False)
                   srv_proc.wait(timeout=5)
               finally:
-                  sh("sudo ip netns del ns_srv 2>/dev/null |
-
-| true", check=False)
-                  sh("sudo ip netns del ns_cli 2>/dev/null |
-
-| true", check=False)
+                  sh("sudo ip netns del ns_srv 2>/dev/null", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null", check=False)
 
               with open("results/netem_tcp_results.json", "w") as f:
                   json.dump(all_results, f, indent=2)
@@ -494,7 +482,7 @@ jobs:
         shell: bash
         env:
           CRYPTO_TRIALS: ${{ github.event.inputs.crypto_trials }}
-          LD_LIBRARY_PATH: /usr/local/lib:/usr/local/lib64
+          LD_LIBRARY_PATH: /usr/local/lib
           OQS_INSTALL_PATH: /usr/local
         run: |
           set -eo pipefail
