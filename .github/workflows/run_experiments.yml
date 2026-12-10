@@ -12,7 +12,7 @@ on:
           - "0.16.0"
           - "0.17.0-rc1"
       crypto_trials:
-        description: "Trials per primitive (use 300 for paper; 50 for quick test)"
+        description: "Trials per primitive (300 for paper; 50 for quick test)"
         required: true
         default: "300"
         type: string
@@ -23,21 +23,30 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: 1. Install OS deps, liboqs build tools, and sch_netem kernel module
+      - name: 1. Install OS dependencies, build tools, and sch_netem kernel module
         run: |
+          set -eo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake ninja-build git libssl-dev \
             python3-venv python3-dev iproute2 iputils-ping util-linux \
-            "linux-modules-extra-$(uname -r)" || true
-          sudo modprobe sch_netem || true
+            "linux-modules-extra-$(uname -r)" |
+
+| true
+          sudo modprobe sch_netem |
+
+| true
           mkdir -p results
 
-      - name: 2. Build liboqs (with Stateful LMS enabled) & install liboqs-python
+      - name: 2. Build liboqs (with Stateful LMS enabled), install liboqs-python, and verify import
         run: |
+          set -eo pipefail
           VER="${{ github.event.inputs.liboqs_version }}"
+          rm -rf liboqs liboqs-python ~/oqs-venv
+
           git clone --depth 1 --branch "${VER}" https://github.com/open-quantum-safe/liboqs.git
           cmake -S liboqs -B liboqs/build -GNinja \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DOQS_BUILD_ONLY_LIB=ON \
@@ -46,6 +55,9 @@ jobs:
           cmake --build liboqs/build --parallel "$(nproc)"
           sudo cmake --build liboqs/build --target install
           sudo ldconfig
+          ls -la /usr/local/lib/liboqs* |
+
+| true
 
           python3 -m venv ~/oqs-venv
           source ~/oqs-venv/bin/activate
@@ -57,20 +69,30 @@ jobs:
             pip install ./liboqs-python
           fi
 
-      - name: 3. Write all three experiment scripts
+          export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:${LD_LIBRARY_PATH:-}"
+          export OQS_INSTALL_PATH="/usr/local"
+          python3 -c "import oqs; print('Loaded liboqs:', oqs.oqs_version(), 'wrapper:', oqs.oqs_python_version())"
+
+      - name: 3. Write complete experiment scripts (crypto, 50-round tc netem, 100-seed kappa_fb)
         run: |
+          set -eo pipefail
+
           cat << 'EOF' > bench_crypto.py
-          import json, os, platform, statistics, time
+          import json, os, platform, statistics, time, traceback
           import numpy as np
           import oqs
 
           TRIALS = int(os.environ.get("CRYPTO_TRIALS", "300"))
           MSG = b"HETERO-PQ-BFT-consensus-block-digest-32B"
 
+          print("oqs_version:", oqs.oqs_version())
+          print("oqs_python_version:", oqs.oqs_python_version())
+
           enabled_sigs = list(oqs.get_enabled_sig_mechanisms())
           enabled_stfl = []
           if hasattr(oqs, "get_enabled_stateful_sig_mechanisms"):
               enabled_stfl = list(oqs.get_enabled_stateful_sig_mechanisms())
+          print(f"Enabled stateless sigs ({len(enabled_sigs)}), stateful sigs ({len(enabled_stfl)})")
 
           def pick_alg(candidates, pool):
               lower_map = {p.lower(): p for p in pool}
@@ -83,21 +105,6 @@ jobs:
                           return p
               return None
 
-          targets = [
-              ("ML-DSA-65", ["ML-DSA-65"]),
-              ("MAYO-3", ["MAYO-3"]),
-              ("FN-DSA-1024", ["Falcon-padded-1024", "Falcon-1024"]),
-              ("SLH-DSA-192f", ["SLH_DSA_PURE_SHA2_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"]),
-              ("SLH-DSA-192s", ["SLH_DSA_PURE_SHA2_192S", "SLH-DSA-SHA2-192s", "SPHINCS+-SHA2-192s-simple"]),
-          ]
-
-          results = {
-              "host": platform.processor() or platform.machine(),
-              "liboqs_version": oqs.oqs_version(),
-              "trials_target": TRIALS,
-              "primitives": []
-          }
-
           def summarize(times_ms):
               arr = np.array(times_ms, dtype=float)
               med = float(np.median(arr))
@@ -107,83 +114,121 @@ jobs:
               cv = float(np.std(arr, ddof=1) / mean * 100.0) if len(arr) > 1 and mean > 0 else 0.0
               return {"med": med, "iqr": float(q75 - q25), "p95": p95, "cv_pct": cv}
 
+          targets = [
+              ("ML-DSA-65", ["ML-DSA-65"]),
+              ("MAYO-3", ["MAYO-3"]),
+              ("SNOVA-III", ["SNOVA_III_S_AES", "SNOVA_III_S", "SNOVA_III_B", "SNOVA_III_K"]),
+              ("FN-DSA-1024", ["Falcon-padded-1024", "Falcon-1024"]),
+              ("SLH-DSA-192f", ["SLH_DSA_PURE_SHA2_192F", "SLH-DSA-SHA2-192f", "SPHINCS+-SHA2-192f-simple"]),
+              ("SLH-DSA-192s", ["SLH_DSA_PURE_SHA2_192S", "SLH-DSA-SHA2-192s", "SPHINCS+-SHA2-192s-simple"]),
+          ]
+
+          results = {
+              "host": platform.processor() or platform.machine(),
+              "liboqs_version": oqs.oqs_version(),
+              "oqs_python_version": oqs.oqs_python_version(),
+              "trials_target": TRIALS,
+              "primitives": [],
+              "errors": [],
+          }
+
           for label, cands in targets:
               alg = pick_alg(cands, enabled_sigs)
               if not alg:
-                  print(f"[SKIP] {label} not found in enabled mechanisms.")
+                  msg = f"{label} not found in enabled stateless mechanisms"
+                  print("[SKIP]", msg)
+                  results["errors"].append(msg)
                   continue
-              # Cap SLH-DSA-192s at 100 trials if >200 to keep CI well under timeout (still 5x larger than n=20)
-              n_run = min(TRIALS, 100) if label == "SLH-DSA-192s" and TRIALS > 100 else TRIALS
-              print(f"Benchmarking {label} ({alg}) for n={n_run} trials...")
-              with oqs.Signature(alg) as signer:
-                  pk = signer.generate_keypair()
-                  # Warmup
-                  sig0 = signer.sign(MSG)
-                  assert signer.verify(MSG, sig0, pk)
-                  sign_ms, ver_ms, sig_lens = [], [], []
-                  for _ in range(n_run):
-                      t0 = time.perf_counter()
-                      sig = signer.sign(MSG)
-                      t1 = time.perf_counter()
-                      ok = signer.verify(MSG, sig, pk)
-                      t2 = time.perf_counter()
-                      assert ok
-                      sign_ms.append((t1 - t0) * 1000.0)
-                      ver_ms.append((t2 - t1) * 1000.0)
-                      sig_lens.append(len(sig))
-                  row = {
-                      "label": label,
-                      "oqs_name": alg,
-                      "n": n_run,
-                      "pk_bytes": len(pk),
-                      "sig_bytes": int(round(statistics.median(sig_lens))),
-                      "sign": summarize(sign_ms),
-                      "verify": summarize(ver_ms),
-                  }
-                  results["primitives"].append(row)
-                  print(f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
-                        f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}, CV={row['sign']['cv_pct']:.1f}%) | "
-                        f"Ver med={row['verify']['med']:.3f} ms")
+              # Match Section IV.A n >= 200 commitment for SLH-DSA-192s while bounding runtime (~5 min)
+              n_run = min(TRIALS, 200) if label == "SLH-DSA-192s" and TRIALS > 200 else TRIALS
+              try:
+                  print(f"Benchmarking {label} ({alg}) for n={n_run} trials...")
+                  with oqs.Signature(alg) as signer:
+                      pk = signer.generate_keypair()
+                      sig0 = signer.sign(MSG)
+                      assert signer.verify(MSG, sig0, pk)
+                      sign_ms, ver_ms, sig_lens = [], [], []
+                      for _ in range(n_run):
+                          t0 = time.perf_counter()
+                          sig = signer.sign(MSG)
+                          t1 = time.perf_counter()
+                          ok = signer.verify(MSG, sig, pk)
+                          t2 = time.perf_counter()
+                          assert ok
+                          sign_ms.append((t1 - t0) * 1000.0)
+                          ver_ms.append((t2 - t1) * 1000.0)
+                          sig_lens.append(len(sig))
+                      row = {
+                          "label": label,
+                          "oqs_name": alg,
+                          "n": n_run,
+                          "pk_bytes": len(pk),
+                          "sig_bytes": int(round(statistics.median(sig_lens))),
+                          "sign": summarize(sign_ms),
+                          "verify": summarize(ver_ms),
+                      }
+                      results["primitives"].append(row)
+                      print(
+                          f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
+                          f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}, CV={row['sign']['cv_pct']:.1f}%) | "
+                          f"Ver med={row['verify']['med']:.3f} ms"
+                      )
+              except Exception as exc:
+                  err = f"{label} ({alg}) failed: {exc}"
+                  print("[ERROR]", err)
+                  traceback.print_exc()
+                  results["errors"].append(err)
 
-          # Stateful LMS benchmark (choose H10/W4 so tree keygen completes in <1s; report exact bytes)
+          # Stateful LMS benchmark isolated in try/except so it cannot block stateless output
           lms_alg = pick_alg(
               ["LMS_SHA256_M24_H10_W4", "LMS_SHA256_H10_W4", "LMS_SHA256_H10_W2", "LMS_SHA256_H5_W4"],
-              enabled_stfl
+              enabled_stfl,
           )
           if lms_alg and hasattr(oqs, "StatefulSignature"):
-              n_lms = min(TRIALS, 300)
-              print(f"Benchmarking Stateful LMS ({lms_alg}) for n={n_lms} trials...")
-              with oqs.StatefulSignature(lms_alg) as stfl:
-                  pk = stfl.generate_keypair()
-                  sign_ms, ver_ms, sig_lens = [], [], []
-                  for _ in range(n_lms):
-                      t0 = time.perf_counter()
-                      sig = stfl.sign(MSG)
-                      t1 = time.perf_counter()
-                      ok = stfl.verify(MSG, sig, pk)
-                      t2 = time.perf_counter()
-                      assert ok
-                      sign_ms.append((t1 - t0) * 1000.0)
-                      ver_ms.append((t2 - t1) * 1000.0)
-                      sig_lens.append(len(sig))
-                  row = {
-                      "label": f"LMS ({lms_alg})",
-                      "oqs_name": lms_alg,
-                      "n": n_lms,
-                      "pk_bytes": len(pk),
-                      "sig_bytes": int(round(statistics.median(sig_lens))),
-                      "sign": summarize(sign_ms),
-                      "verify": summarize(ver_ms),
-                  }
-                  results["primitives"].append(row)
-                  print(f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
-                        f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}) | "
-                        f"Ver med={row['verify']['med']:.3f} ms")
+              try:
+                  n_lms = min(TRIALS, 300)
+                  print(f"Benchmarking Stateful LMS ({lms_alg}) for n={n_lms} trials...")
+                  with oqs.StatefulSignature(lms_alg) as stfl:
+                      pk = stfl.generate_keypair()
+                      sign_ms, ver_ms, sig_lens = [], [], []
+                      for _ in range(n_lms):
+                          t0 = time.perf_counter()
+                          sig = stfl.sign(MSG)
+                          t1 = time.perf_counter()
+                          ok = stfl.verify(MSG, sig, pk)
+                          t2 = time.perf_counter()
+                          assert ok
+                          sign_ms.append((t1 - t0) * 1000.0)
+                          ver_ms.append((t2 - t1) * 1000.0)
+                          sig_lens.append(len(sig))
+                      row = {
+                          "label": f"LMS ({lms_alg})",
+                          "oqs_name": lms_alg,
+                          "n": n_lms,
+                          "pk_bytes": len(pk),
+                          "sig_bytes": int(round(statistics.median(sig_lens))),
+                          "sign": summarize(sign_ms),
+                          "verify": summarize(ver_ms),
+                      }
+                      results["primitives"].append(row)
+                      print(
+                          f"  PK={row['pk_bytes']} B, Sig={row['sig_bytes']} B | "
+                          f"Sign med={row['sign']['med']:.3f} ms (p95={row['sign']['p95']:.3f}) | "
+                          f"Ver med={row['verify']['med']:.3f} ms"
+                      )
+              except Exception as exc:
+                  err = f"Stateful LMS ({lms_alg}) failed: {exc}"
+                  print("[ERROR]", err)
+                  traceback.print_exc()
+                  results["errors"].append(err)
           else:
-              print(f"[INFO] Stateful LMS not benchmarked. Enabled stateful algs: {enabled_stfl[:10]}")
+              msg = f"Stateful LMS skipped. Enabled stateful algs: {enabled_stfl[:10]}"
+              print("[INFO]", msg)
+              results["errors"].append(msg)
 
           with open("results/crypto_results.json", "w") as f:
               json.dump(results, f, indent=2)
+          print("Wrote results/crypto_results.json successfully.")
           EOF
 
           cat << 'EOF' > bench_netem_tcp.py
@@ -193,7 +238,7 @@ jobs:
           PORT = 19555
           SERVER_IP = "10.99.0.1"
           CLIENT_IP = "10.99.0.2"
-          ROUNDS = 20
+          ROUNDS = 50
           LOSS_RATES = [0.0, 0.1, 0.5, 1.0]
 
           # Exact verified wire QC byte sizes from HETERO-PQ-BFT
@@ -278,8 +323,12 @@ jobs:
               script = os.path.abspath(__file__)
               all_results = []
               try:
-                  sh("sudo ip netns del ns_srv 2>/dev/null || true", check=False)
-                  sh("sudo ip netns del ns_cli 2>/dev/null || true", check=False)
+                  sh("sudo ip netns del ns_srv 2>/dev/null |
+
+| true", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null |
+
+| true", check=False)
                   sh("sudo ip netns add ns_srv")
                   sh("sudo ip netns add ns_cli")
                   sh("sudo ip link add veth_srv type veth peer name veth_cli")
@@ -289,7 +338,6 @@ jobs:
                   sh(f"sudo ip netns exec ns_cli ip addr add {CLIENT_IP}/24 dev veth_cli")
                   sh("sudo ip netns exec ns_srv ip link set lo up && sudo ip netns exec ns_srv ip link set veth_srv up")
                   sh("sudo ip netns exec ns_cli ip link set lo up && sudo ip netns exec ns_cli ip link set veth_cli up")
-                  # Disable TSO/GSO so netem shapes real 1500-byte MTU frames
                   sh("sudo ip netns exec ns_srv ip link set dev veth_srv mtu 1500")
                   sh("sudo ip netns exec ns_cli ip link set dev veth_cli mtu 1500")
 
@@ -301,7 +349,7 @@ jobs:
                       netem_cmd = f"delay 40ms 8ms distribution normal {loss_arg} rate 100mbit limit 10000"
                       sh(f"sudo ip netns exec ns_srv tc qdisc replace dev veth_srv root netem {netem_cmd}")
                       sh(f"sudo ip netns exec ns_cli tc qdisc replace dev veth_cli root netem {netem_cmd}")
-                      print(f"\n=== tc netem: 80 ms RTT, 100 Mbps, {loss}% packet loss ===")
+                      print(f"\n=== tc netem: 80 ms RTT, 100 Mbps, {loss}% packet loss (n={ROUNDS}) ===")
                       for name, sz in PAYLOADS:
                           out = subprocess.check_output(
                               ["sudo", "ip", "netns", "exec", "ns_cli", py, script, "--client", str(sz), str(ROUNDS)],
@@ -321,8 +369,12 @@ jobs:
                   sh(f"sudo ip netns exec ns_cli {py} {script} --stop", check=False)
                   srv_proc.wait(timeout=5)
               finally:
-                  sh("sudo ip netns del ns_srv 2>/dev/null || true", check=False)
-                  sh("sudo ip netns del ns_cli 2>/dev/null || true", check=False)
+                  sh("sudo ip netns del ns_srv 2>/dev/null |
+
+| true", check=False)
+                  sh("sudo ip netns del ns_cli 2>/dev/null |
+
+| true", check=False)
 
               with open("results/netem_tcp_results.json", "w") as f:
                   json.dump(all_results, f, indent=2)
@@ -335,9 +387,6 @@ jobs:
           import json, math
           import numpy as np
 
-          # 100-seed malicious-leader withholding sweep (f=14, N=72, 100 Mbps, B=512, Basic 3-Phase)
-          # Models sticky Byzantine leaders attempting to hold L_streak=12 consecutive views by
-          # withholding fast-path QCs past Delta_fb*=290 ms, bounded by Algorithm 1's kappa_fb rotation.
           SEEDS = range(20261206, 20261306)
           ROUNDS = 120
           B = 512
@@ -347,9 +396,8 @@ jobs:
           D_TREE = math.ceil(math.log(72, K_FAN))
           V_CPU = 2.0
           DELTA_FB = 290.0
-          DELTA_VIEW_ROT = 160.0  # Pacemaker NewView rotation cost (2*RTT)
+          DELTA_VIEW_ROT = 160.0
 
-          # Signature sizes & latencies (ms)
           S_MAYO, T_S_MAYO, T_V_MAYO = 681, 0.623, 0.270
           S_ML,   T_S_ML,   T_V_ML   = 3309, 0.156, 0.067
           S_TX,   T_V_TX             = 5517, 0.067
@@ -372,12 +420,10 @@ jobs:
 
               seed_tps = []
               all_lat = []
-              # Fraction of leaders that are Byzantine: f/N = 14/72
               p_byz = 14.0 / 72.0
 
               for seed in SEEDS:
                   rng = np.random.default_rng(seed)
-                  # Build round-level leader sequence with sticky streaks (each leader slot runs L_streak views unless rotated)
                   is_fb_round = []
                   is_rot_round = []
                   while len(is_fb_round) < ROUNDS:
@@ -394,7 +440,6 @@ jobs:
                   is_fb_round = np.array(is_fb_round[:ROUNDS])
                   is_rot_round = np.array(is_rot_round[:ROUNDS])
 
-                  # Normal round latency draws
                   L_n = rng.uniform(25, 55, size=(ROUNDS, 3, 58))
                   J1_n = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
                   J2_n = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
@@ -404,7 +449,6 @@ jobs:
                   t_prop_n = K_FAN*(B*S_TX + S_QC_NORM + 256)/R + D_TREE*40.0 + (B*T_V_TX)/V_CPU
                   t_rd_n = t_prop_n + (np.maximum(tw_n, S_QC_NORM/R) + (2.0/V_CPU)*SUM_VER_NORM + K_FAN*S_QC_NORM/R).sum(axis=1)
 
-                  # Withholding fallback round latency draws (leader waits past Delta_fb* to collect TC_fb)
                   L_f = rng.uniform(25, 55, size=(ROUNDS, 3, 58))
                   J1_f = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
                   J2_f = rng.lognormal(0, 0.2, size=(ROUNDS, 3, 58))
@@ -447,25 +491,34 @@ jobs:
           EOF
 
       - name: 4. Execute Crypto Microbenchmarks (pinned to CPU core 0)
+        shell: bash
         env:
           CRYPTO_TRIALS: ${{ github.event.inputs.crypto_trials }}
-          LD_LIBRARY_PATH: /usr/local/lib
+          LD_LIBRARY_PATH: /usr/local/lib:/usr/local/lib64
+          OQS_INSTALL_PATH: /usr/local
         run: |
+          set -eo pipefail
           source ~/oqs-venv/bin/activate
-          taskset -c 0 python3 bench_crypto.py | tee results/crypto_log.txt
+          taskset -c 0 python3 bench_crypto.py 2>&1 | tee results/crypto_log.txt
 
-      - name: 5. Execute Real Linux tc netem Packet-Loss TCP Framing Benchmark
+      - name: 5. Execute 50-Round Real Linux tc netem Packet-Loss TCP Framing Benchmark
+        shell: bash
         run: |
+          set -eo pipefail
           source ~/oqs-venv/bin/activate
-          python3 bench_netem_tcp.py | tee results/netem_log.txt
+          python3 bench_netem_tcp.py 2>&1 | tee results/netem_log.txt
 
       - name: 6. Execute 100-Seed kappa_fb Malicious-Leader Withholding Sweep
+        shell: bash
         run: |
+          set -eo pipefail
           source ~/oqs-venv/bin/activate
-          python3 sim_kappa_withholding.py | tee results/kappa_log.txt
+          python3 sim_kappa_withholding.py 2>&1 | tee results/kappa_log.txt
 
-      - name: 7. Auto-Generate Ready-to-Paste LaTeX Tables
+      - name: 7. Auto-Generate Ready-to-Paste IEEEtran LaTeX Tables
+        shell: bash
         run: |
+          set -eo pipefail
           source ~/oqs-venv/bin/activate
           python3 - << 'EOF'
           import json, os
@@ -481,20 +534,20 @@ jobs:
 
           lines = ["% === AUTO-GENERATED READY-TO-PASTE IEEETRAN LATEX TABLES ==="]
 
-          # 1. Measured liboqs Primitives (drop-in rows for tab:primitives)
           if os.path.exists("results/crypto_results.json"):
               with open("results/crypto_results.json") as f:
                   cr = json.load(f)
-              lines.append(f"\n% --- Measured liboqs {cr.get('liboqs_version','?')} on {cr.get('host','?')} ---")
+              lines.append(f"\n% --- Measured liboqs {cr.get('liboqs_version','?')} (wrapper {cr.get('oqs_python_version','?')}) on {cr.get('host','?')} ---")
               lines.append("% Paste these rows into tab:primitives in Section IV.A:")
               for p in cr.get("primitives", []):
                   lines.append(
                       f"{esc(p['label'])} & M/{p['n']} & {p['pk_bytes']:,} & {p['sig_bytes']:,} & "
                       f"{p['sign']['med']:.3f} & {p['sign']['iqr']:.3f} & {p['sign']['p95']:.3f} & "
-                      f"{p['verify']['med']:.3f} & {p['verify']['p95']:.3f} \\\\"
+                      f"{p['verify']['med']:.3f} & {p['verify']['p95']:.3f} \\\\ % CV={p['sign']['cv_pct']:.1f}%"
                   )
+              for err in cr.get("errors", []):
+                  lines.append(f"% [NOTE] {err}")
 
-          # 2. Complete IEEEtran table for tc netem packet-loss TCP validation
           if os.path.exists("results/netem_tcp_results.json"):
               with open("results/netem_tcp_results.json") as f:
                   nt = json.load(f)
@@ -502,7 +555,7 @@ jobs:
                   "",
                   r"\begin{table}[!t]",
                   r"\centering",
-                  r"\caption{Linux \texttt{tc netem} Real TCP Packet-Loss Validation (100~Mbps, 80~ms RTT, MTU~1500)}",
+                  r"\caption{Linux \texttt{tc netem} Cold-Connection TCP Slow-Start Packet-Loss Validation (100~Mbps, 80~ms RTT, \texttt{initcwnd}=10~MSS, MTU~1500, $n=50$)}",
                   r"\label{tab:netem_loss}",
                   r"\setlength{\tabcolsep}{2.0pt}",
                   r"\resizebox{\columnwidth}{!}{%",
@@ -522,7 +575,6 @@ jobs:
                   r"\end{table}",
               ])
 
-          # 3. Complete IEEEtran table for 100-seed kappa_fb leader-withholding sweep
           if os.path.exists("results/kappa_results.json"):
               with open("results/kappa_results.json") as f:
                   kp = json.load(f)
@@ -555,7 +607,9 @@ jobs:
               f.write(text)
           print(text)
           EOF
+
       - name: 8. Upload downloadable results bundle
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: hetero-pq-bft-results
